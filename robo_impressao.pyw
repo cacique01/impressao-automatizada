@@ -8,6 +8,8 @@ Robô de Impressão Offline  (v2: pré-visualização + busca)
    (basta digitar o primeiro nome). Clique num item para ver o PDF ao lado.
 4. "Imprimir tudo" imprime a pasta inteira em ordem de nome (natural: doc2 < doc10).
    "Imprimir selecionados" imprime só o que você marcou na lista.
+5. Em "Impressão" escolha: um lado só (todos) OU frente e verso só nos documentos
+   com mais de 1 página (documentos de 1 página saem sempre em um lado só).
 
 Funciona offline.
  - Pré-visualização/busca em PDF: precisa do PyMuPDF  ->  pip install pymupdf
@@ -90,6 +92,17 @@ EXTENSOES = {
 }
 DIRETO_CUPS = {".pdf", ".txt", ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 
+LADOS = [
+    "Um lado só (todos os documentos)",
+    "Frente e verso (só documentos com mais de 1 página)",
+]
+
+# Constantes da API do Windows para frente e verso (iguais às do win32con)
+DM_DUPLEX = 0x00001000
+DM_IN_BUFFER = 8
+DM_OUT_BUFFER = 2
+DC_DUPLEX = 7
+
 
 # ---------------------------------------------------------------- utilidades
 def normalizar(txt: str) -> str:
@@ -141,12 +154,50 @@ def converter_para_pdf(caminho: str, pasta_tmp: str) -> str:
     return pdf
 
 
-def imprimir_windows_direto(caminho: str, impressora: str, copias: int):
+def contar_paginas(caminho: str) -> int:
+    """Número de páginas do PDF. Imagens (e o que não der para ler) contam como 1."""
+    if caminho.lower().endswith(".pdf") and fitz is not None:
+        try:
+            with fitz.open(caminho) as doc:
+                return len(doc)
+        except Exception:
+            return 1
+    return 1
+
+
+def criar_dc_impressora(impressora: str, frente_verso: bool):
+    """Windows: cria o contexto da impressora já com 'um lado' (1) ou 'frente e verso' (2)."""
+    import win32gui
+    import win32print
+    import win32ui
+    try:
+        h = win32print.OpenPrinter(impressora)
+        try:
+            props = win32print.GetPrinter(h, 2)
+            devmode = props["pDevMode"]
+            if frente_verso and not win32print.DeviceCapabilities(impressora, props["pPortName"], DC_DUPLEX):
+                raise RuntimeError("a impressora não informa suporte a frente e verso")
+            devmode.Duplex = 2 if frente_verso else 1  # 1 = um lado · 2 = frente e verso (borda longa)
+            devmode.Fields |= DM_DUPLEX
+            win32print.DocumentProperties(0, h, impressora, devmode, devmode, DM_IN_BUFFER | DM_OUT_BUFFER)
+            hdc = win32gui.CreateDC("WINSPOOL", impressora, devmode)
+        finally:
+            win32print.ClosePrinter(h)
+        return win32ui.CreateDCFromHandle(hdc)
+    except Exception as e:
+        if frente_verso:  # não imprime errado em silêncio: o arquivo vai para a lista de falhas
+            raise RuntimeError(f"Não foi possível ativar frente e verso: {e}")
+        dc = win32ui.CreateDC()  # um lado: usa a configuração padrão da impressora
+        dc.CreatePrinterDC(impressora)
+        return dc
+
+
+def imprimir_windows_direto(caminho: str, impressora: str, copias: int, frente_verso: bool = False):
     """Windows: renderiza cada página (PDF) ou a imagem e envia direto à impressora.
     Precisa de:  pip install pywin32 pillow  (e pymupdf para PDFs)."""
     try:
         import win32con
-        import win32ui
+        import win32ui  # noqa: F401  (usado em criar_dc_impressora)
         from PIL import Image, ImageWin
     except ImportError:
         raise RuntimeError("Faltam bibliotecas. No PowerShell rode:  pip install pywin32 pillow")
@@ -165,15 +216,15 @@ def imprimir_windows_direto(caminho: str, impressora: str, copias: int):
             with Image.open(caminho) as im:
                 yield im.convert("RGB")
 
-    dc = win32ui.CreateDC()
-    dc.CreatePrinterDC(impressora)
+    n_pag = contar_paginas(caminho)
+    dc = criar_dc_impressora(impressora, frente_verso)
     larg = dc.GetDeviceCaps(win32con.HORZRES)
     alt = dc.GetDeviceCaps(win32con.VERTRES)
     iniciou = False
     try:
         dc.StartDoc(os.path.basename(caminho))
         iniciou = True
-        for _ in range(copias):
+        for c in range(copias):
             for img in paginas():
                 # gira se a página e a folha tiverem orientações diferentes
                 if (img.width > img.height) != (larg > alt):
@@ -183,6 +234,11 @@ def imprimir_windows_direto(caminho: str, impressora: str, copias: int):
                 x, y = (larg - w) // 2, (alt - h) // 2
                 dc.StartPage()
                 ImageWin.Dib(img).draw(dc.GetHandleOutput(), (x, y, x + w, y + h))
+                dc.EndPage()
+            # frente e verso: se a cópia acabou numa página ímpar, uma folha em branco
+            # impede que a 1ª página da próxima cópia saia no verso da última folha
+            if frente_verso and n_pag % 2 == 1 and c < copias - 1:
+                dc.StartPage()
                 dc.EndPage()
         dc.EndDoc()
     except Exception:
@@ -196,13 +252,16 @@ def imprimir_windows_direto(caminho: str, impressora: str, copias: int):
         dc.DeleteDC()
 
 
-def imprimir_arquivo(caminho: str, impressora: str, copias: int):
+def imprimir_arquivo(caminho: str, impressora: str, copias: int, frente_verso: bool = False):
+    """frente_verso=True: só os documentos com mais de 1 página saem em frente e verso."""
     ext = os.path.splitext(caminho)[1].lower()
     if IS_WINDOWS and ext in (".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"):
         # Não depende de nenhum programa associado: desenha direto na impressora escolhida.
-        imprimir_windows_direto(caminho, impressora, copias)
+        duplex = frente_verso and contar_paginas(caminho) > 1
+        imprimir_windows_direto(caminho, impressora, copias, duplex)
         return
     if IS_WINDOWS:
+        # Word/Excel/etc.: o Windows usa a configuração da própria impressora (sem controle de lados).
         import ctypes
         for _ in range(copias):
             r = ctypes.windll.shell32.ShellExecuteW(None, "printto", caminho, f'"{impressora}"', None, 0)
@@ -214,7 +273,9 @@ def imprimir_arquivo(caminho: str, impressora: str, copias: int):
         tmp = tempfile.mkdtemp(prefix="robo_")
         alvo = converter_para_pdf(caminho, tmp)
     try:
-        subprocess.run(["lp", "-d", impressora, "-n", str(copias), alvo],
+        duplex = frente_verso and contar_paginas(alvo) > 1
+        lados = "two-sided-long-edge" if duplex else "one-sided"
+        subprocess.run(["lp", "-d", impressora, "-n", str(copias), "-o", f"sides={lados}", alvo],
                        check=True, capture_output=True, text=True, timeout=60)
     except subprocess.CalledProcessError as e:
         raise RuntimeError(e.stderr.strip() or "Erro no comando lp")
@@ -237,6 +298,7 @@ class App(tk.Tk):
         self.copias = tk.IntVar(value=1)
         self.intervalo = tk.DoubleVar(value=2.0)
         self.ordem = tk.StringVar(value=ORDENS[0])
+        self.lados = tk.StringVar(value=LADOS[0])
 
         self.arquivos = []        # todos os arquivos da pasta (ordem de nome)
         self.visiveis = []        # o que está na lista agora (após filtro)
@@ -302,6 +364,11 @@ class App(tk.Tk):
         cb = ttk.Combobox(f3b, textvariable=self.ordem, values=ORDENS, state="readonly", width=34)
         cb.pack(side="left", padx=6)
         cb.bind("<<ComboboxSelected>>", lambda e: self.reordenar())
+
+        f3c = ttk.Frame(esq)
+        f3c.pack(fill="x", **pad)
+        ttk.Label(f3c, text="Impressão:").pack(side="left")
+        ttk.Combobox(f3c, textvariable=self.lados, values=LADOS, state="readonly", width=48).pack(side="left", padx=6)
 
         f4 = ttk.LabelFrame(esq, text="Pesquisar (nome do arquivo ou texto do PDF)")
         f4.pack(fill="x", **pad)
@@ -681,10 +748,15 @@ class App(tk.Tk):
         if not self.impressora.get():
             messagebox.showwarning("Atenção", "Escolha a impressora.")
             return
+        frente_verso = self.lados.get() == LADOS[1]
+        aviso = f"\n\nImpressão: {self.lados.get()}."
+        if frente_verso and IS_WINDOWS:
+            aviso += ("\nNo Windows, frente e verso vale para PDF e imagens; "
+                      "Word/Excel seguem a configuração da própria impressora.")
         if not messagebox.askyesno(
             "Confirmar",
             f"Imprimir {len(fila)} documento(s) em '{self.impressora.get()}' "
-            f"({self.copias.get()} cópia(s) cada)?",
+            f"({self.copias.get()} cópia(s) cada)?{aviso}",
         ):
             return
         self.parar.clear()
@@ -692,9 +764,9 @@ class App(tk.Tk):
         for b in (self.btn_tudo, self.btn_sel):
             b.config(state="disabled")
         self.btn_parar.config(state="normal")
-        threading.Thread(target=self.trabalho, args=(fila,), daemon=True).start()
+        threading.Thread(target=self.trabalho, args=(fila, frente_verso), daemon=True).start()
 
-    def trabalho(self, fila):
+    def trabalho(self, fila, frente_verso=False):
         total = len(fila)
         erros = []
         self.after(0, lambda: self.barra.config(maximum=total, value=0))
@@ -704,7 +776,7 @@ class App(tk.Tk):
             self.after(0, lambda i=i, n=nome: self.status.config(text=f"Imprimindo {i}/{total}: {n}"))
             try:
                 imprimir_arquivo(os.path.join(self.pasta.get(), nome),
-                                 self.impressora.get(), max(1, self.copias.get()))
+                                 self.impressora.get(), max(1, self.copias.get()), frente_verso)
             except Exception as e:
                 erros.append((nome, str(e)))
             self.after(0, lambda i=i: self.barra.config(value=i))
